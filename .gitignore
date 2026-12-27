@@ -1,0 +1,24 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# WeChat keys & exported chat logs (never commit)
+all_keys.json
+config.json
+.wechat-cli/
+wx-export/
+raw.json
+*_聊天记录.json
+*_聊天记录.md
+share_聊天记录.json
+share_聊天记录.md
+share_*.json
+share_*.md
+integrity.md
+
+# Local editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
