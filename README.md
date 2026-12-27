@@ -1,10 +1,10 @@
 # wechat-export · 微信聊天记录导出 Skill
 
-> 一条命令，把某个微信会话（单聊 / 群聊）的全部消息导出成结构化 JSON、可读 Markdown 和一份可核对的完整性报告。
-> 调用本地 `wechat-cli` 读取数据库，导出全程离线；终端不输出聊天正文与原始行，内容只落在你自己的文件里。
+> 一条命令，把某个微信会话（单聊 / 群聊）的全部**文本与语音**导出成结构化 JSON、可读 Markdown 和一份可核对的匿名完整性报告。
+> 文本直读本地数据库、语音全离线转文字并支持断点续传；终端不输出聊天正文与原始行，内容只落在你自己的文件里。
 
-`wechat-export` 是基于 [`wechat-cli`](https://pypi.org/project/wechat-cli/) 的**导出编排、解析、对账、脱敏与 Agent Skill 包装层**（本仓库不包含数据库解密或逆向实现）。
-它只负责「把记录导出来」，内容分析、语音转文字、图片解密交给别的工具。
+`wechat-export` 是基于 [`wechat-cli`](https://pypi.org/project/wechat-cli/) 的**一体化文本 + 语音导出、解析、对账、脱敏与 Agent Skill 包装层**（本仓库不包含数据库解密或逆向实现）。
+默认运行即自动导出文本与语音（未安装语音可选包的新电脑会温和提示并照常完成文本导出）。内容分析、图片/视频解密交给别的工具。
 
 ---
 
@@ -14,7 +14,9 @@
 - **自动处理大历史**：按时间窗倒序抓取（默认 30 天 / 窗），命中单窗条数上限时自动二分重抓，尽量不漏消息。
 - **结构化数据**：统一 `wxchat/1` schema，逐条包含时间、发送方、角色、类型、文本、原始行，下游可直接消费。
 - **可核对的完整性报告**：导出条数 vs 微信统计总数、类型分布、匿名发送方分布、每月消息量、抓取窗口、超过 7 天的断档、截断与早停告警、未解析行计数。
-- **消息类型覆盖**：`text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `system` `recall`；语音附带时长，`-Media` 附带本地媒体路径，撤回消息按系统标记识别，尽量不误伤普通聊天。
+- **消息类型覆盖**：`text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `system` `recall`；语音附带时长，`-Media` 附带图片/文件/链接本地路径，撤回消息按系统标记识别，尽量不误伤普通聊天。
+- **文本 + 语音一体化离线导出（先保文本、大会话自动后台）**：一条命令同时导出文字记录与语音转文字；**先原子落盘全部文本与报告**，再启动语音转写（即使模型/密钥报错也绝不丢文本）。默认待转写语音 >100 条自动转入后台进程运行并实时写 `voice_status.json`，每 20 条原子保存增量缓存，每 200 条或每 60 秒（以及结束/中断/失败时）回写合并文档，中断重跑秒接上。
+- **精准语音配对与零 `ffmpeg` 原声归档**：从 `media_*.db` 提取 SILK v3 音频，采用「两轮 + 全局最小时长误差 + 跨分钟 ≤1.0s 补配对」（解决同分钟连发多条语音与空壳行混杂）；`silk-python`（预编译 wheel，兼容 Python 3.13）内存解码直喂 `faster-whisper`（GPU 自动尝试 `BatchedInferencePipeline` 批处理加速，缺 CUDA 运行库自动平滑回退 CPU `int8`）；`-ExportAudio` 用 PyAV Ogg/Opus 24kbps 导出小体积可播原声（4 小时约 50MB，比 WAV 小约 9 倍），配合 `-Html` 生成可搜索、可筛选、内嵌播放器的离线网页档案。
 - **隐私优先的默认值**：终端不打印聊天正文、`raw` 和 `wxid`；`-Check` 掩码路径中的 `wxid_` 与用户名；默认输出目录避开 OneDrive 同步目录；创建后收紧 ACL 并校验结果；原始消息行列表默认不落盘。
 - **可分享的脱敏副本**：`-Redact` 生成 `share_*` 文件：姓名换成「我 / 对方 / 成员A… / 系统」，`wxid_`、本机盘符路径、手机号（含空格/横线分隔）、15/18 位身份证、银行卡、邮箱、链接、@ 提及打码（邮箱域名与 @ 提及互不冲突），丢弃 `raw`、顶层 `username`、`media`；支持 `-MaskNames` 补打码本人真名，`-ShiftDays` 平移日期。
 - **密钥卫生**：`-Harden` 收紧 `~/.wechat-cli` 权限，`-PurgeKeys` 删除密钥缓存。
@@ -35,6 +37,8 @@
 | 目录权限 | 创建后用 `icacls` 去掉继承，只保留「当前用户 + SYSTEM」的完全控制，并校验返回码与继承状态。 |
 | 原始数据 | 原始消息行列表默认不落盘；仅调试时加 `-KeepRaw` 才写出 `raw.json`。 |
 | 分享副本 | 用 `-Redact` 生成 `share_*`；若正文里含本人真名请加 `-MaskNames`；需要隐藏真实日期再加 `-ShiftDays N`。 |
+| 语音转写与原声 | `silk-python` 内存解码直喂本地 `faster-whisper`，不上传云端；默认不留音频文件，仅 `-ExportAudio` 时在导出目录生成 `audio/*.ogg`（脱敏 `share_*` 绝不引用）；增量缓存位于 `%USERPROFILE%\wx-export\_cache\`（哈希文件名、已收紧 ACL），可 `-ClearVoiceCache` 删除。 |
+| 临时解密库 | `wechat-cli` 自身会在 `%TEMP%\wechat_cli_cache\` 缓存解密后的临时 SQLite 库，可用 `-CleanTempDb` 一键清理。 |
 | 密钥缓存 | `~/.wechat-cli/all_keys.json` 可用 `-Harden` 收紧目录权限、导出完用 `-PurgeKeys` 删除。 |
 
 > 说明：`-Redact` 是按姓名列表 + 正则做的脱敏，能去掉直接标识，但正文里的地址、独特事件、金额等仍可能让人推断出身份，「脱敏」不等于「匿名化」。公开分享前请自己过一遍，并尽量只分享 `share_*` 文件，不发未脱敏的 JSON / Markdown。
@@ -45,8 +49,11 @@
 
 - **Windows 10 / 11**（当前只适配 Windows；依赖 `icacls`、`tasklist` 和 `.cmd` 包装器）
 - **微信 4.x 桌面版**，在本机登录过一次（进程名 `Weixin.exe`）
-- **Python 3.9+**（仅使用标准库，无需额外 pip 依赖；已在 `Python 3.13` 验证）
-- **wechat-cli**：`pip install -U wechat-cli`（已验证版本：`0.2.4`）
+- **Python 3.9+**（主脚本自身仅使用标准库；已在 `Python 3.13` 验证）
+- **wechat-cli**：`wechat-cli==0.2.4`（数据读取依赖，推荐通过 `setup.cmd` 装入独立 `.venv`）
+- **可选（推荐，启用自动语音转文字）**：`pip install -r requirements-voice.txt`（即 `silk-python>=0.2.9,<1` 与 `faster-whisper>=1.2.1,<2`；Windows + Python 3.13 有预编译 wheel，无需 C++ 编译工具、无需 `ffmpeg`、无需 PyTorch；首次运行会下载模型，默认 `small` 约 460MB，之后纯离线；未安装时主命令仍会正常完成文本导出）
+  - 国内网络下载模型慢可先设：`set HF_ENDPOINT=https://hf-mirror.com`
+  - 或提前下好模型目录，用 `-VoiceModel <本地路径>` 纯离线加载
 - 首次取密钥时微信需要保持运行：`wechat-cli init`（已缓存密钥后，微信不运行也能离线导出）
 
 ---
@@ -54,12 +61,11 @@
 ## 📦 安装
 
 ```bat
-:: 1) 安装依赖
-pip install -U wechat-cli
+:: 1) 推荐：一键在独立 .venv 里装齐依赖并自检（不污染全局 Python，锁死 wechat-cli==0.2.4）
+::    国内网络可加 --mirror；有 NVIDIA 显卡想加速可加 --gpu（约 800MB CUDA 运行库）
+setup.cmd --mirror
 
 :: 2) 把本目录放到 Agent 的 skills 目录（示例）
-::    ~/.agents/skills/wechat-export/
-::    或者直接 git clone 后手动拷贝
 git clone https://github.com/JOKER250520/wechat-export-skill.git wechat-export
 xcopy /E /I wechat-export "%USERPROFILE%\.agents\skills\wechat-export"
 
@@ -67,7 +73,7 @@ xcopy /E /I wechat-export "%USERPROFILE%\.agents\skills\wechat-export"
 wx-export.cmd -Check
 ```
 
-`wx-export.cmd` 会自动切 UTF-8 代码页并设置 `PYTHONUTF8` / `PYTHONIOENCODING`，避免中文 Windows 下 `❤` 等字符触发 GBK 编码错误。
+`wx-export.cmd` 会优先使用目录内的 `.venv\Scripts\python.exe`（不存在则回退系统 `python`），并自动切 UTF-8 代码页避免中文 Windows 下 `❤` 等字符触发 GBK 编码错误。
 
 ---
 
@@ -90,7 +96,11 @@ wx-export.cmd -Chat "张三"
 %USERPROFILE%\wx-export\张三_20261227-1800\
 ├─ 张三_聊天记录.json      # 结构化数据集，schema: wxchat/1
 ├─ 张三_聊天记录.md        # 按天分节的人读版
-└─ integrity.md            # 完整性报告（只有计数，可以直接给别人看）
+├─ integrity.md            # 匿名完整性报告（-SingleDoc 时并入 MD 文末）
+├─ voice_status.json       # 可选：语音转写实时进度与计数（不含正文）
+├─ 张三_聊天记录.html      # 可选：-Html 离线网页档案
+├─ audio/*.ogg             # 可选：-ExportAudio 可播原声（不进 share_*）
+└─ share_*                 # 可选：-Redact 脱敏分享副本
 ```
 
 ---
@@ -109,7 +119,21 @@ wx-export.cmd -Chat <会话名> [选项]
 | `-Out <目录>` | 指定输出目录；建议放本地盘，避开同步盘 |
 | `-ChunkDays N` | 抓取时间窗宽度，默认 `30` 天 |
 | `-Limit N` | 单个时间窗条数上限，默认 `8000`；命中就自动二分重抓 |
-| `-Media` | 解析图片 / 语音 / 视频 / 文件的本地路径（不解密本体） |
+| `-Media` | 解析图片 / 文件 / 链接的本地路径（不解密本体；语音本体已自动走转写） |
+| `-ExportAudio` | 同时导出可播放原声至 `audio/*.ogg`（Ogg/Opus 24kbps，无 `libopus` 回退 `.wav`；与 `-NoVoice` 同用时跳过） |
+| `-Html` | 额外生成零依赖离线 HTML 档案（支持搜索、类型筛选、配合 `-ExportAudio` 内嵌播放器） |
+| `-SingleDoc` | 将完整性报告并入 `<会话>_聊天记录.md` 文末，不再单独写出 `integrity.md` |
+| `-NoVoice` | 跳过语音离线转写（仅导出文本与元数据，极速模式） |
+| `-Voice` | （现已默认开启）强制要求启用语音转写（缺依赖时报错退出，但文本仍已先保存） |
+| `-VoiceBgThreshold N` | 待转写（未命中缓存）语音超过 `N` 条时自动转后台运行（默认 `100`） |
+| `-VoiceForeground` | 强制前台同步等待全部语音转写完成 |
+| `-VoiceBackground` | 强制把语音转写转入后台运行 |
+| `-NoVoiceCache` | 忽略本地语音转写缓存，强制重新转写 |
+| `-ClearVoiceCache` | 清理本地语音转写缓存（配合 `-Chat` 仅清该会话，不配合则清全部） |
+| `-CleanTempDb` | 清理 `%TEMP%\wechat_cli_cache\` 中 `wechat-cli` 留下的解密临时库 |
+| `-VoiceModel <名或路径>` | 指定 `faster-whisper` 模型名或本地目录（默认 `small`；GPU 可选 `large-v3-turbo`，老电脑可选 `base` / `tiny`） |
+| `-VoiceDevice <模式>` | `auto`（默认，优先 CUDA，运行库缺失自动回退 CPU）/ `cpu` / `cuda` |
+| `-VoiceLang <语言>` | 语言代码，默认 `zh`；传 `auto` 自动识别语种 |
 | `-Redact` | 额外生成可分享的脱敏副本 `share_*` |
 | `-ShiftDays N` | 在脱敏副本里把日期整体平移 N 天，隐藏真实日期 |
 | `-MaskNames "名1,名2"` | 脱敏时额外打码的姓名/词语（逗号分隔，例如本人真名） |
@@ -150,6 +174,7 @@ wx-export.cmd -Chat "群名" -Limit 20000 -ChunkDays 7
 | `types` / `senders` | 类型分布、发送方分布 |
 | `media_failures` / `unparsed` / `unparsed_samples` | 媒体失败数、未解析行数与样例 |
 | `windows` | 每个抓取窗口及其条数 |
+| `voice_asr` | 语音离线转写汇总统计与状态（可选；如 `total`、`skipped_reason` 或后台状态） |
 | `field_notes` | 字段含义的自描述 |
 | `messages` | 消息数组（按下文排序，`i` 从 1 递增） |
 | `partial` | 是否为区间导出 |
@@ -166,6 +191,9 @@ wx-export.cmd -Chat "群名" -Limit 20000 -ChunkDays 7
 | `content` | 仅 `text` 有正文 |
 | `raw` | 原始行（含类型前缀 / XML），用于核对；分享前务必丢弃 |
 | `dur_s` | 语音时长（秒，可选） |
+| `transcript` | 语音离线转写文本（已装语音依赖且未传 `-NoVoice` 时自动写入，分享前会被 `-Redact` 打码） |
+| `voice_status` | 语音转写状态：`ok` / `empty` / `missing` / `failed` |
+| `audio_file` | 可选原声音频相对路径（仅 `-ExportAudio` 时写入，`share_*` 会丢弃） |
 | `media` | 本地媒体绝对路径（需 `-Media`，可选） |
 | `mention` | 是否带 @ 提及（可选） |
 
@@ -176,7 +204,7 @@ wx-export.cmd -Chat "群名" -Limit 20000 -ChunkDays 7
 ### `integrity.md`
 
 - 数据集条数 vs 微信统计总数（`差额 = 总数 − 数据集条数`：`0` 为一致；为负需排查窗口边界重复或口径差异；为正需排查截断、早停、清理或未解析行）
-- 区间导出提示、截断/早停告警、覆盖区间、未解析行、媒体失败数
+- 区间导出提示、截断/早停告警、覆盖区间、未解析行、媒体失败数、语音转写统计与状态
 - 类型分布 / 匿名发送方分布（`我 / 对方 / 成员A… / 系统`）/ 每月消息量
 - 全部抓取窗口及每窗条数（含是否可能截断的备注）
 - 超过 7 天的断档列表
@@ -184,8 +212,9 @@ wx-export.cmd -Chat "群名" -Limit 20000 -ChunkDays 7
 
 ### `share_聊天记录.json` / `share_聊天记录.md`（仅 `-Redact`）
 
-`schema: wxchat-share/1`，每条只有 `i` / `ts` / `who` / `type` / `content`（可选 `dur_s`）。
-姓名替换、wxid 丢弃、号码打码、URL 替换、`raw` 丢弃。
+`schema: wxchat-share/1`，每条包含 `i` / `ts` / `who` / `type` / `content`（可选 `dur_s`、`voice_status`、`transcript`）。
+姓名替换、wxid 丢弃、本机路径/号码打码、URL 替换、`raw` 与 `audio_file` 丢弃。
+注意：`-Redact` 生成的是独立的 `share_*` 副本，不会修改未脱敏的主 `.md` / `.html` / `.json`。
 
 ---
 
@@ -236,10 +265,19 @@ wechat-export/
 ├─ SKILL.md                    # Agent Skill 主说明（何时用 / 三步流程 / 隐私红线 / 自检）
 ├─ README.md                   # 本文件
 ├─ LICENSE                     # MIT License
-├─ .gitignore                  # 忽略密钥、导出产物与 Python 缓存
-├─ wx-export.cmd               # Windows 入口：UTF-8 包装 + 调用 Python
+├─ .gitignore                  # 忽略 .venv、密钥、导出产物、音频与缓存
+├─ .gitattributes              # 统一行尾（.cmd/.bat 使用 CRLF，其余 LF）
+├─ setup.cmd                   # 一键创建独立 .venv 并安装锁版本依赖（--mirror / --gpu）
+├─ requirements.txt            # 锁定 wechat-cli==0.2.4
+├─ requirements-voice.txt      # silk-python + faster-whisper（预编译 wheel，无 ffmpeg）
+├─ requirements-gpu.txt        # 可选 NVIDIA CUDA 12 运行库（nvidia-cublas-cu12/cudnn-cu12）
+├─ wx-export.cmd               # Windows 入口：优先 .venv + UTF-8 包装
+├─ CHANGELOG.md                # 版本变更记录
 ├─ scripts/
-│  └─ wxexport.py              # 主程序（纯标准库）
+│  ├─ wxexport.py              # 主程序（先写文本再转语音、后台作业、HTML、脱敏与对账）
+│  └─ voice_asr.py             # 语音提取、Ogg/Opus 原声导出、GPU 批处理与断点续传模块
+├─ tests/
+│  └─ test_smoke.py            # 纯合成冒烟测试（零真实聊天数据、零网络）
 └─ references/
    └─ troubleshooting.md       # 排错手册
 ```
@@ -249,7 +287,7 @@ wechat-export/
 ## ⚠️ 已知局限
 
 - 仅支持 Windows + 微信 4.x 桌面版；macOS / Linux / 手机端未适配。
-- 只导出记录与元数据：不转写语音、不解密图片视频、不做内容分析。
+- 只导出记录与元数据：不解密图片/视频、不做内容分析；语音转文字已默认集成，首次需安装 `silk-python` 与 `faster-whisper` 并下载模型（未在电脑端加载的旧语音或无 `voicelength` 的空壳记录会记为 `missing`）。
 - 时间精度为分钟（与微信库一致），同分钟内的消息顺序按抓取顺序。
 - 依赖第三方 `wechat-cli`（已验证版本 `0.2.4`）；上游或微信大版本升级可能改变输出格式、数据库或密钥机制，届时需升级并重新验证。
 - 单日消息数超过 `-Limit` 时不会再往下拆分（工具会发出告警并在 `integrity.md` 标记），超大群建议显式调大 `-Limit`。

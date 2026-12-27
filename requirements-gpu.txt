@@ -1,0 +1,3 @@
+# Optional NVIDIA CUDA 12 runtime DLLs for faster-whisper GPU acceleration on Windows (~800 MB)
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

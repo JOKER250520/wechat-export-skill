@@ -14,12 +14,14 @@ import argparse
 import collections
 import datetime as dt
 import hashlib
+import html as html_lib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # 已验证配合的 wechat-cli 版本（上游改输出格式时供提示）
@@ -132,7 +134,7 @@ RE_PATH_EXT = re.compile(
     r'amr|silk|mp3|wav|m4a|pdf|docx?|xlsx?|pptx?|zip|rar|7z|txt|csv)(?=$|[\s"<>|])',
     re.I,
 )
-RE_PATH = re.compile(r'(?:[A-Za-z]:\\[^\s"<>]+)')
+RE_PATH = re.compile(r'(?:[A-Za-z]:\\[^\s"<>，。；、！？：（）【】《》“”‘’]+)')
 RE_AT = re.compile(r"@[^\s@]{1,40}")
 
 
@@ -327,51 +329,55 @@ def build(raws: list[str], is_group: bool, chat: str, username: str,
             "raw": "原始行（含类型前缀/XML），用于核对；分享前务必丢弃",
             "media": "本地媒体绝对路径（需 --media 解析）",
             "dur_s": "语音时长（秒）",
+            "transcript": "语音离线转写文本（已装语音依赖且未传 -NoVoice 时写入；分享前会随 -Redact 一并打码）",
+            "voice_status": "语音转写状态：ok / empty / missing / failed",
+            "audio_file": "可选原声音频相对路径（仅 -ExportAudio 时写入，share_* 会丢弃）",
         },
         "messages": items,
     }
 
 
-def render_md(doc: dict, path: Path) -> None:
-    out = [f"# {doc['chat']} 聊天记录", "",
-           f"- 条数：{doc['message_count']}",
-           f"- 区间：{doc['range']['start']} → {doc['range']['end']}",
-           f"- 导出：{doc['generated_at']}", ""]
-    cur = None
-    for it in doc["messages"]:
-        if it["date"] != cur:
-            cur = it["date"]
-            out += ["", f"## {cur}", ""]
-        who = "我" if it["role"] == "me" else it["sender"]
-        kind = it["type"]
-        if kind == "text":
-            body = it["content"].replace("\n", "  \n")
-        elif kind == "voice":
-            body = f"[语音 {it.get('dur_s') or '?'}s]"
-        elif kind == "recall":
-            body = "[撤回了一条消息]"
-        elif kind == "system":
-            body = "[系统消息]"
-        else:
-            body = f"[{kind}]"
-        out.append(f"**{it['time'][:5]} {who}**：{body}")
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+def atomic_write_text(path: Path, text: str) -> None:
+    """原子写文本文件（先写 .tmp 再 replace），防止中途中断或后台回写留下残缺文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def build_aliases(doc: dict) -> dict[str, str]:
-    """把发送方映射为匿名标签（我 / 对方 / 成员A… / 系统）。"""
-    is_group = doc["is_group"]
-    senders = [s for s in doc["senders"] if s != "me" and s not in SYSTEM_SENDERS]
-    alias: dict[str, str] = {"me": "我"}
-    for s in SYSTEM_SENDERS:
-        alias[s] = "系统"
-    for i, s in enumerate(senders):
-        alias[s] = f"成员{LABELS[i] if i < len(LABELS) else 'M' + str(i)}" if is_group else "对方"
-    return alias
+def compute_gaps(doc: dict) -> list[tuple[str, str, int]]:
+    gaps = []
+    msgs = doc.get("messages") or []
+    for prev, cur in zip(msgs, msgs[1:]):
+        d1 = dt.datetime.strptime(prev["ts"], "%Y-%m-%d %H:%M:%S")
+        d2 = dt.datetime.strptime(cur["ts"], "%Y-%m-%d %H:%M:%S")
+        if (d2 - d1).days >= 7:
+            gaps.append((prev["ts"][:16], cur["ts"][:16], (d2 - d1).days))
+    return gaps
 
 
-def render_report(doc: dict, gaps, path: Path) -> None:
-    """完整性报告：仅含计数与匿名发送方标签，不含正文、会话名或真实昵称。"""
+def _voice_md_body(it: dict, include_audio: bool = False) -> str:
+    dur = it.get("dur_s")
+    label = f"[语音 {dur if dur is not None else '?'}s]"
+    tr = (it.get("transcript") or "").strip()
+    parts = [label]
+    if tr:
+        parts.append(tr.replace("\n", "  \n"))
+    else:
+        st = it.get("voice_status")
+        if st == "missing":
+            parts.append("（未找到本地音频）")
+        elif st == "failed":
+            parts.append("（转写失败）")
+        elif st == "empty":
+            parts.append("（无有效人声）")
+    if include_audio and it.get("audio_file"):
+        parts.append(f"[▶ 原声]({it['audio_file']})")
+    return " ".join(parts)
+
+
+def build_report_lines(doc: dict, gaps) -> list[str]:
+    """构建匿名完整性报告文本行：不含正文、会话名或真实昵称。"""
     delta = doc["wechat_total"] - doc["message_count"]
     alias = build_aliases(doc)
     truncated = int(doc.get("truncated_windows") or 0)
@@ -385,7 +391,7 @@ def render_report(doc: dict, gaps, path: Path) -> None:
     if doc.get("partial"):
         lines.append("- 本次为**区间导出**，上面的总数仅供参照，不做全量对账")
     elif delta == 0:
-        lines.append(f"- 差额：0（一致）")
+        lines.append("- 差额：0（一致）")
     elif delta < 0:
         lines.append(f"- 差额：{delta}（数据集多于微信统计，可能存在窗口边界重复或统计口径差异）")
     else:
@@ -399,6 +405,42 @@ def render_report(doc: dict, gaps, path: Path) -> None:
         f"- 来源：{doc['source']}",
         f"- 未解析原始行：{doc['unparsed']}",
         f"- 媒体路径解析失败：{doc['media_failures']}",
+    ]
+    va = doc.get("voice_asr")
+    if isinstance(va, dict) and va.get("total", 0) > 0:
+        reason = va.get("skipped_reason")
+        lines += ["", "## 语音离线转写", ""]
+        if reason == "missing_deps":
+            lines += [
+                f"- 语音条数：{va.get('total', 0)}",
+                "- 状态：未运行（缺少可选依赖，运行 `setup.cmd` 或 `pip install -U silk-python faster-whisper` 后重跑即可自动补全）",
+            ]
+        elif reason == "no_voice_flag":
+            lines += [
+                f"- 语音条数：{va.get('total', 0)}",
+                "- 状态：已按 `-NoVoice` 跳过",
+            ]
+        elif reason == "background_running":
+            lines += [
+                f"- 语音条数：{va.get('total', 0)}",
+                f"- 状态：后台转写进行中（待转写 {va.get('todo', '?')} 条，缓存命中 {va.get('cached', 0)} 条，完成后自动合并更新；进度见 `voice_status.json`）",
+            ]
+        elif reason == "voice_error":
+            lines += [
+                f"- 语音条数：{va.get('total', 0)}",
+                f"- 状态：转写出错已保留全部文本（{va.get('error', '未知错误')}）",
+            ]
+        else:
+            lines += [
+                f"- 语音条数：{va.get('total', 0)}",
+                f"- 音频命中：{va.get('matched', 0)}（缺失 {va.get('missing', 0)}）",
+                f"- 转写成功：{va.get('transcribed', 0)}（其中缓存复用 {va.get('cached', 0)}）/ 空 {va.get('empty', 0)} / 失败 {va.get('failed', 0)}",
+                f"- 原声导出：{va.get('exported_audio', 0)}",
+                f"- 时长偏差 >1.5s：{va.get('dur_mismatch', 0)}",
+                f"- 模型 / 设备：{va.get('model') or '-'} / {va.get('device') or '-'} ({va.get('compute_type') or '-'})"
+                + (" [batched]" if va.get("batched") else ""),
+            ]
+    lines += [
         "", "## 类型分布", "", "| 类型 | 条数 |", "| --- | ---: |",
     ]
     lines += [f"| {k} | {v} |" for k, v in doc["types"].items()]
@@ -425,12 +467,164 @@ def render_report(doc: dict, gaps, path: Path) -> None:
     lines += [
         "", "## 局限", "",
         "- 时间精度为分钟（微信库原始粒度），同分钟内顺序按抓取顺序。",
-        "- 非文字消息只留类型与元数据；图片/语音/视频本体仍在微信 msg\\ 目录，未复制未解密。",
-        "- 不做语音转文字、不做内容分析——本工具只负责导出。",
+        "- 非文字消息只留类型与元数据；图片/视频本体仍在微信目录，未复制未解密。",
+        "- 默认在已安装 `silk-python` + `faster-whisper` 时自动离线转写语音（可 `-NoVoice` 跳过）；加 `-ExportAudio` 可导出小体积原声（Ogg/Opus）。",
         "- 微信升级/重新登录会换密钥：先打开微信，再 wechat-cli init --force。",
         "",
     ]
-    path.write_text("\n".join(lines), encoding="utf-8")
+    return lines
+
+
+def render_md(doc: dict, path: Path, gaps=None, single_doc: bool = False) -> None:
+    out = [f"# {doc['chat']} 聊天记录", "",
+           f"- 条数：{doc['message_count']}",
+           f"- 区间：{doc['range']['start']} → {doc['range']['end']}",
+           f"- 导出：{doc['generated_at']}", ""]
+    cur = None
+    for it in doc["messages"]:
+        if it["date"] != cur:
+            cur = it["date"]
+            out += ["", f"## {cur}", ""]
+        who = "我" if it["role"] == "me" else it["sender"]
+        kind = it["type"]
+        if kind == "text":
+            body = it["content"].replace("\n", "  \n")
+        elif kind == "voice":
+            body = _voice_md_body(it, include_audio=True)
+        elif kind == "recall":
+            body = "[撤回了一条消息]"
+        elif kind == "system":
+            body = "[系统消息]"
+        else:
+            body = f"[{kind}]"
+        out.append(f"**{it['time'][:5]} {who}**：{body}")
+    if single_doc and gaps is not None:
+        out += ["", "---", ""] + build_report_lines(doc, gaps)
+    atomic_write_text(path, "\n".join(out) + "\n")
+
+
+def render_html(doc: dict, path: Path) -> None:
+    """生成零外部依赖的离线 HTML 聊天档案（全文 html.escape 防 XSS，支持搜索/筛选/原声播放）。"""
+    esc = html_lib.escape
+    title = esc(f"{doc['chat']} 聊天记录")
+    rows = []
+    cur_date = None
+    for it in doc["messages"]:
+        d = it["date"]
+        if d != cur_date:
+            cur_date = d
+            rows.append(f'<div class="day" data-day="{esc(d)}">{esc(d)}</div>')
+        role = it["role"]
+        who = "我" if role == "me" else it["sender"]
+        kind = it["type"]
+        cls = "msg me" if role == "me" else ("msg sys" if role == "system" else "msg other")
+        if kind == "text":
+            body_html = f'<div class="body">{esc(it["content"]).replace(chr(10), "<br>")}</div>'
+        elif kind == "voice":
+            dur = it.get("dur_s")
+            label = f"语音 {dur if dur is not None else '?'}s"
+            tr = (it.get("transcript") or "").strip()
+            if tr:
+                txt_html = f'<div class="tr">{esc(tr).replace(chr(10), "<br>")}</div>'
+            else:
+                st = it.get("voice_status") or ""
+                note = {"missing": "未找到本地音频", "failed": "转写失败", "empty": "无有效人声"}.get(st, "")
+                txt_html = f'<div class="tr muted">{esc(note)}</div>' if note else ""
+            audio_html = ""
+            af = it.get("audio_file")
+            if af:
+                mime = "audio/ogg" if af.endswith(".ogg") else "audio/wav"
+                audio_html = f'<audio controls preload="none"><source src="{esc(af)}" type="{mime}"></audio>'
+            body_html = f'<div class="body"><span class="badge">{esc(label)}</span>{txt_html}{audio_html}</div>'
+        elif kind == "recall":
+            body_html = '<div class="body muted">[撤回了一条消息]</div>'
+        elif kind == "system":
+            body_html = '<div class="body muted">[系统消息]</div>'
+        else:
+            body_html = f'<div class="body muted">[{esc(kind)}]</div>'
+        rows.append(
+            f'<div class="{cls}" data-type="{esc(kind)}" data-date="{esc(d)}">'
+            f'<div class="meta"><span class="who">{esc(who)}</span>'
+            f'<span class="tm">{esc(it["time"][:5])}</span></div>{body_html}</div>'
+        )
+    types_opts = "".join(
+        f'<option value="{esc(k)}">{esc(k)} ({v})</option>'
+        for k, v in doc.get("types", {}).items()
+    )
+    page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+:root{{--bg:#f4f5f7;--card:#fff;--me:#d8f0ff;--other:#fff;--text:#1f2329;--muted:#6b7280;--border:#e5e7eb;--accent:#0b6bcb}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#111418;--card:#1b2028;--me:#163854;--other:#1f2630;--text:#e6edf3;--muted:#9aa4b2;--border:#2d3748;--accent:#58a6ff}}}}
+*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}}
+header{{position:sticky;top:0;z-index:10;background:var(--card);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}}
+header h1{{margin:0;font-size:16px;margin-right:auto}}
+input,select{{padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-size:14px}}
+input{{min-width:220px}}main{{max-width:860px;margin:0 auto;padding:16px}}
+.count{{font-size:12px;color:var(--muted)}}
+.day{{text-align:center;color:var(--muted);font-size:12px;margin:20px 0 10px}}
+.msg{{max-width:80%;margin:8px 0;padding:10px 12px;border-radius:12px;background:var(--other);border:1px solid var(--border);word-break:break-word}}
+.msg.me{{margin-left:auto;background:var(--me);border-color:transparent}}
+.msg.sys{{margin:8px auto;max-width:90%;text-align:center;background:transparent;border:none;color:var(--muted);font-size:12px}}
+.meta{{display:flex;gap:8px;align-items:baseline;font-size:12px;color:var(--muted);margin-bottom:4px}}
+.who{{font-weight:600;color:var(--text)}}.body{{line-height:1.5;font-size:14px}}
+.badge{{display:inline-block;padding:1px 7px;border-radius:999px;font-size:12px;background:var(--accent);color:#fff;margin-bottom:4px}}
+.tr{{margin-top:4px}}.muted{{color:var(--muted)}}
+audio{{display:block;width:100%;max-width:340px;height:32px;margin-top:6px}}
+.hidden{{display:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1>{title}（{doc['message_count']} 条）</h1>
+<input id="q" type="search" placeholder="搜索文字 / 语音转写...">
+<select id="tp"><option value="">全部类型</option>{types_opts}</select>
+<span id="cnt" class="count"></span>
+</header>
+<main id="list">{''.join(rows)}</main>
+<script>
+const q=document.getElementById('q'),tp=document.getElementById('tp'),cnt=document.getElementById('cnt');
+const items=[...document.querySelectorAll('.msg')].map(el=>({{el,type:el.dataset.type,date:el.dataset.date,hay:el.textContent.toLowerCase()}}));
+const days=[...document.querySelectorAll('.day')];
+let timer=null;
+function apply(){{
+  const kw=q.value.trim().toLowerCase(),t=tp.value;let shown=0;const daySet=new Set();
+  for(const it of items){{
+    const ok=(!t||it.type===t)&&(!kw||it.hay.includes(kw));
+    it.el.classList.toggle('hidden',!ok);
+    if(ok){{shown++;daySet.add(it.date);}}
+  }}
+  for(const d of days)d.classList.toggle('hidden',!daySet.has(d.dataset.day));
+  cnt.textContent=`显示 ${{shown}} / ${{items.length}}`;
+}}
+q.addEventListener('input',()=>{{clearTimeout(timer);timer=setTimeout(apply,180);}});
+tp.addEventListener('change',apply);apply();
+</script>
+</body>
+</html>
+"""
+    atomic_write_text(path, page)
+
+
+def build_aliases(doc: dict) -> dict[str, str]:
+    """把发送方映射为匿名标签（我 / 对方 / 成员A… / 系统）。"""
+    is_group = doc["is_group"]
+    senders = [s for s in doc["senders"] if s != "me" and s not in SYSTEM_SENDERS]
+    alias: dict[str, str] = {"me": "我"}
+    for s in SYSTEM_SENDERS:
+        alias[s] = "系统"
+    for i, s in enumerate(senders):
+        alias[s] = f"成员{LABELS[i] if i < len(LABELS) else 'M' + str(i)}" if is_group else "对方"
+    return alias
+
+
+def render_report(doc: dict, gaps, path: Path) -> None:
+    """完整性报告：仅含计数与匿名发送方标签，不含正文、会话名或真实昵称。"""
+    atomic_write_text(path, "\n".join(build_report_lines(doc, gaps)) + "\n")
 
 
 # ---------------------------------------------------------------- 脱敏
@@ -487,8 +681,13 @@ def redact(doc: dict, shift_days: int, extra_names: list[str] | None = None):
         o = {"i": it["i"], "ts": ts.strftime("%Y-%m-%d %H:%M:%S"),
              "who": alias.get(it["sender"], default_who), "type": it["type"],
              "content": mask(it["content"]) if it["type"] == "text" else ""}
-        if it.get("dur_s"):
+        if it.get("dur_s") is not None:
             o["dur_s"] = it["dur_s"]
+        if it["type"] == "voice":
+            if it.get("voice_status"):
+                o["voice_status"] = it["voice_status"]
+            if it.get("transcript"):
+                o["transcript"] = mask(it["transcript"])
         out.append(o)
 
     share = {
@@ -517,7 +716,8 @@ def render_share_md(share: dict, path: Path) -> None:
         if kind == "text":
             body = m["content"].replace("\n", "  \n")
         elif kind == "voice":
-            body = f"[语音 {m.get('dur_s') or '?'}s]"
+            # share_* 刻意不传 include_audio，不引用本机音频路径
+            body = _voice_md_body(m, include_audio=False)
         elif kind == "recall":
             body = "[撤回了一条消息]"
         elif kind == "system":
@@ -525,7 +725,152 @@ def render_share_md(share: dict, path: Path) -> None:
         else:
             body = f"[{kind}]"
         lines.append(f"**{m['ts'][11:16]} {m['who']}**：{body}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_write_text(path, "\n".join(lines) + "\n")
+
+
+def write_outputs(doc: dict, gaps, out_dir: Path, stem: str, opts: dict) -> dict:
+    """统一原子写出全部产出（供前台与后台语音作业共用）。"""
+    jf = out_dir / f"{stem}_聊天记录.json"
+    atomic_write_text(jf, json.dumps(doc, ensure_ascii=False, indent=1))
+    mf = out_dir / f"{stem}_聊天记录.md"
+    single_doc = bool(opts.get("single_doc"))
+    render_md(doc, mf, gaps=gaps, single_doc=single_doc)
+    rf = None
+    if not single_doc:
+        rf = out_dir / "integrity.md"
+        render_report(doc, gaps, rf)
+    hf = None
+    if opts.get("html"):
+        hf = out_dir / f"{stem}_聊天记录.html"
+        render_html(doc, hf)
+    sm = None
+    sj = None
+    counters = None
+    if opts.get("redact"):
+        extra_names = opts.get("extra_names") or []
+        share, counters = redact(doc, int(opts.get("shift") or 0), extra_names)
+        sj = out_dir / "share_聊天记录.json"
+        atomic_write_text(sj, json.dumps(share, ensure_ascii=False, indent=1))
+        sm = out_dir / "share_聊天记录.md"
+        render_share_md(share, sm)
+    return {
+        "json": jf,
+        "md": mf,
+        "report": rf,
+        "html": hf,
+        "share_json": sj,
+        "share_md": sm,
+        "redact_counters": counters,
+    }
+
+
+def temp_db_cache_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "wechat_cli_cache"
+
+
+def clean_temp_db_cache() -> tuple[int, int]:
+    """清理 wechat-cli 在 %TEMP%\\wechat_cli_cache 留下的明文解密临时数据库。"""
+    cdir = temp_db_cache_dir()
+    if not cdir.exists():
+        return 0, 0
+    files = 0
+    freed = 0
+    for p in list(cdir.iterdir()):
+        if p.is_file():
+            try:
+                freed += p.stat().st_size
+                p.unlink()
+                files += 1
+            except OSError:
+                pass
+    return files, freed
+
+
+def is_pid_alive(pid: int) -> bool:
+    """跨平台判断进程 PID 是否仍在运行（用于后台语音作业并发锁）。"""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            p = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+                capture_output=True,
+            )
+            out = (p.stdout or b"").decode("mbcs", "replace")
+            return f'"{pid}"' in out
+        except OSError:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def active_voice_job_pid(out_dir: Path) -> int | None:
+    """若同目录已有存活的后台语音作业，返回其 PID，避免并发写坏文档与状态。"""
+    status_path = out_dir / "voice_status.json"
+    if not status_path.exists():
+        return None
+    try:
+        st = json.loads(status_path.read_text(encoding="utf-8"))
+        if st.get("state") == "running":
+            pid = int(st.get("pid") or 0)
+            if pid and pid != os.getpid() and is_pid_alive(pid):
+                return pid
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def launch_voice_job(out_dir: Path, jf: Path, stem: str, render_opts: dict,
+                     model_name: str, device_pref: str, lang: str,
+                     use_cache: bool, export_audio: bool) -> tuple[int, Path, Path]:
+    """以 detached 后台进程启动语音转写，防止大会话在 Agent 或终端中超时中断。"""
+    existing_pid = active_voice_job_pid(out_dir)
+    if existing_pid is not None:
+        raise CliError(
+            f"该输出目录已有正在运行的后台语音任务（PID={existing_pid}），"
+            f"请等待完成或查看 {out_dir / 'voice_status.json'}"
+        )
+    status_path = out_dir / "voice_status.json"
+    meta_path = out_dir / "voice_job_meta.json"
+    log_path = out_dir / "voice_job.log"
+    meta = {
+        "out_dir": str(out_dir),
+        "json_path": str(jf),
+        "status_path": str(status_path),
+        "stem": stem,
+        "model": model_name,
+        "device": device_pref,
+        "lang": lang,
+        "use_cache": use_cache,
+        "export_audio": export_audio,
+        "render_opts": render_opts,
+    }
+    atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=1))
+    voice_script = Path(__file__).resolve().parent / "voice_asr.py"
+    cmd = [sys.executable, str(voice_script), "--job", str(meta_path)]
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "env": env,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+    else:
+        kwargs["start_new_session"] = True
+
+    with open(log_path, "ab") as log_f:
+        proc = subprocess.Popen(cmd, stdout=log_f, stderr=log_f, **kwargs)
+    return proc.pid, status_path, log_path
 
 
 # ---------------------------------------------------------------- 系统
@@ -594,6 +939,34 @@ def main() -> int:
     ap.add_argument("-Limit", dest="limit", type=int, default=8000,
                     help="单个时间窗上限，命中即二分（默认 8000）")
     ap.add_argument("-Media", dest="media", action="store_true", help="解析媒体本地路径")
+    ap.add_argument("-Voice", dest="voice", action="store_true",
+                    help="（现已默认开启）强制启用本地离线语音转写")
+    ap.add_argument("-NoVoice", dest="no_voice", action="store_true",
+                    help="跳过语音离线转写（仅导出文本与元数据，极速模式）")
+    ap.add_argument("-NoVoiceCache", dest="no_voice_cache", action="store_true",
+                    help="忽略本地语音转写缓存，强制重新转写")
+    ap.add_argument("-ClearVoiceCache", dest="clear_voice_cache", action="store_true",
+                    help="清理本地语音转写缓存（配合 -Chat 仅清该会话）")
+    ap.add_argument("-VoiceModel", dest="voice_model", default="small",
+                    help="语音模型名或本地目录（默认 small；有 GPU 可选 large-v3-turbo，老电脑可选 base）")
+    ap.add_argument("-VoiceDevice", dest="voice_device", choices=("auto", "cpu", "cuda"),
+                    default="auto", help="语音推理设备（默认 auto，CUDA 不可用自动回退 CPU）")
+    ap.add_argument("-VoiceLang", dest="voice_lang", default="zh",
+                    help="语音语言代码（默认 zh，传 auto 自动识别）")
+    ap.add_argument("-VoiceBgThreshold", dest="voice_bg_threshold", type=int, default=100,
+                    help="待转写语音数超过该阈值时自动转后台运行（默认 100）")
+    ap.add_argument("-VoiceForeground", dest="voice_fg", action="store_true",
+                    help="强制前台同步等待全部语音转写完成")
+    ap.add_argument("-VoiceBackground", dest="voice_bg", action="store_true",
+                    help="强制把语音转写转入后台运行")
+    ap.add_argument("-ExportAudio", dest="export_audio", action="store_true",
+                    help="同时导出可播放的原声音频至 audio/（优先小体积 Ogg/Opus，回退 WAV）")
+    ap.add_argument("-Html", dest="html", action="store_true",
+                    help="额外生成零依赖离线 HTML 档案（支持搜索、筛选与原声播放）")
+    ap.add_argument("-SingleDoc", dest="single_doc", action="store_true",
+                    help="将完整性报告并入聊天记录 Markdown 文末，不再单独生成 integrity.md")
+    ap.add_argument("-CleanTempDb", dest="clean_temp_db", action="store_true",
+                    help="清理 wechat-cli 在系统临时目录留下的明文解密数据库缓存")
     ap.add_argument("-Redact", dest="redact", action="store_true", help="另存可分享的脱敏副本")
     ap.add_argument("-ShiftDays", dest="shift", type=int, default=0,
                     help="脱敏时整体平移日期，隐藏真实日期")
@@ -632,6 +1005,18 @@ def main() -> int:
         say(f"-Start ({start}) 不能晚于 -End ({end})", "warn")
         return 2
 
+    if a.clean_temp_db and not a.chat:
+        cnt, freed = clean_temp_db_cache()
+        say(f"已清理 wechat-cli 临时解密库：{cnt} 个文件（释放 {freed / (1024 * 1024):.1f} MB）", "ok")
+
+    if a.clear_voice_cache and not a.chat:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import voice_asr
+        cnt = voice_asr.clear_voice_cache()
+        say(f"已清理 {cnt} 个语音转写缓存文件", "ok")
+
     if a.purge:
         kp = key_path()
         if kp.exists():
@@ -649,6 +1034,11 @@ def main() -> int:
         else:
             say("未发现 ~/.wechat-cli", "step")
 
+    # 维护性开关单独使用时不要求 -Chat，也不依赖 wechat-cli 可用，直接返回 0
+    did_maint = bool(a.clean_temp_db or a.clear_voice_cache or a.purge or a.harden)
+    if did_maint and not (a.chat or a.check or a.list):
+        return 0
+
     base = find_cli()
     try:
         ver = cli(["--version"], base).strip().splitlines()[0]
@@ -660,16 +1050,22 @@ def main() -> int:
         say(f"提示：当前版本与已验证版本 {TESTED_CLI_VERSION} 不同，若解析异常请核对完整性报告", "warn")
 
     if a.check:
+        fatal = False
         cfg = Path.home() / ".wechat-cli" / "config.json"
         if cfg.exists():
             try:
                 db = json.loads(cfg.read_text(encoding="utf-8-sig")).get("db_dir", "")
                 say(f"db_dir: {mask_path(db)}", "step")
-                say(f"db_dir 存在: {bool(db) and Path(db).exists()}", "step")
+                db_ok = bool(db) and Path(db).exists()
+                say(f"db_dir 存在: {db_ok}", "step")
+                if not db_ok:
+                    fatal = True
             except (OSError, json.JSONDecodeError, AttributeError):
                 say("~/.wechat-cli/config.json 无法解析（可尝试 wechat-cli init --force）", "warn")
+                fatal = True
         else:
             say("缺少 ~/.wechat-cli/config.json（先 wechat-cli init）", "warn")
+            fatal = True
         if key_path().exists():
             age = (dt.datetime.now() - dt.datetime.fromtimestamp(key_path().stat().st_mtime)).days
             say(f"密钥缓存: 存在，{age} 天前更新", "step")
@@ -677,13 +1073,40 @@ def main() -> int:
                 say("密钥较旧；导出失败就先打开微信再 init --force", "warn")
         else:
             say("缺少密钥缓存（首次需微信已登录并运行，执行 wechat-cli init）", "warn")
+            fatal = True
         say(f"微信进程: {'运行中' if weixin_running() else '未运行（缓存有效仍可离线导出）'}", "step")
+        try:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import voice_asr
+            ve = voice_asr.probe_voice_env()
+            if ve["ready"]:
+                opus_note = "Ogg/Opus" if ve.get("opus_encoder") else "WAV"
+                say(
+                    f"语音转写: 就绪（{ve['decoder']} + faster-whisper，原声={opus_note}，CUDA 设备={ve['cuda_devices']}，media 密钥={ve['media_keys']}）",
+                    "ok",
+                )
+            else:
+                say(
+                    f"语音转写: 缺少可选依赖（decoder={ve['decoder'] or '无'}，faster_whisper={ve['faster_whisper']}）；"
+                    "运行 setup.cmd 或 pip install -U silk-python faster-whisper 启用",
+                    "warn",
+                )
+        except Exception:
+            pass
+        cdir = temp_db_cache_dir()
+        if cdir.exists():
+            t_bytes = sum(p.stat().st_size for p in cdir.iterdir() if p.is_file())
+            if t_bytes > 0:
+                say(f"临时解密库缓存: {t_bytes / (1024 * 1024):.1f} MB（可加 -CleanTempDb 清理）", "step")
         try:
             ss = sessions(base)
             say(f"会话数: {len(ss)}", "step")
         except CliError as e:
             say(str(e), "warn")
-        return 0
+            fatal = True
+        return 1 if fatal else 0
 
     if a.list:
         ss = sessions(base)
@@ -719,6 +1142,13 @@ def main() -> int:
 
     name = hit["chat"]
     is_group = bool(hit.get("is_group"))
+    if a.clear_voice_cache:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        import voice_asr
+        cnt = voice_asr.clear_voice_cache(str(hit.get("username") or ""))
+        say(f"已清理该会话的语音转写缓存（{cnt} 个文件）", "ok")
     info = stats(name, base)
     total = int(info.get("total") or 0)
     say(f"会话：{name}{'（群）' if is_group else ''}   微信统计 {total:,} 条", "ok")
@@ -741,24 +1171,125 @@ def main() -> int:
     doc["truncated_windows"] = meta["truncated_windows"]
     doc["stopped_early"] = meta["stopped_early"]
 
-    gaps = []
-    for prev, cur in zip(doc["messages"], doc["messages"][1:]):
-        d1 = dt.datetime.strptime(prev["ts"], "%Y-%m-%d %H:%M:%S")
-        d2 = dt.datetime.strptime(cur["ts"], "%Y-%m-%d %H:%M:%S")
-        if (d2 - d1).days >= 7:
-            gaps.append((prev["ts"][:16], cur["ts"][:16], (d2 - d1).days))
-
+    gaps = compute_gaps(doc)
     stem = safe_name(name)
-    jf = out_dir / f"{stem}_聊天记录.json"
-    jf.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    mf = out_dir / f"{stem}_聊天记录.md"
-    render_md(doc, mf)
-    rf = out_dir / "integrity.md"
-    render_report(doc, gaps, rf)
+    extra_names = [x.strip() for x in re.split(r"[,，]", a.mask_names) if x.strip()]
+    render_opts = {
+        "single_doc": bool(a.single_doc),
+        "html": bool(a.html),
+        "redact": bool(a.redact),
+        "shift": int(a.shift),
+        "extra_names": extra_names,
+    }
+
+    # 先原子落盘文本、报告与可选 HTML/脱敏版：确保后续即使语音转写异常也不会丢失任何文本
+    voice_count = doc["types"].get("voice", 0)
+    if a.no_voice and a.voice:
+        say("同时传入 -NoVoice 与 -Voice：以 -Voice（强制开启语音转写）为准", "warn")
+    want_voice = (not a.no_voice) or a.voice
+    if a.export_audio and not want_voice:
+        say("同时传入 -ExportAudio 与 -NoVoice：已跳过语音，本次不会导出原声音频", "warn")
+    if voice_count > 0 and not want_voice:
+        doc["voice_asr"] = {"total": voice_count, "skipped_reason": "no_voice_flag"}
+
+    paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+    jf = paths["json"]
+    mf = paths["md"]
+    rf = paths["report"]
 
     if a.keep_raw:
-        (out_dir / "raw.json").write_text(
-            json.dumps(raws, ensure_ascii=False), encoding="utf-8")
+        atomic_write_text(out_dir / "raw.json", json.dumps(raws, ensure_ascii=False))
+
+    bg_launched = None
+    if voice_count > 0:
+        if not want_voice:
+            say(f"发现 {voice_count:,} 条语音，已按 -NoVoice 跳过转写", "step")
+        else:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import voice_asr
+            try:
+                est = voice_asr.estimate_uncached_voices(
+                    doc,
+                    model_name=a.voice_model,
+                    lang=a.voice_lang,
+                    use_cache=not a.no_voice_cache,
+                )
+                todo_cnt = est["todo"]
+                go_bg = (
+                    a.voice_bg
+                    or (not a.voice_fg and todo_cnt > max(a.voice_bg_threshold, 0))
+                )
+                if go_bg and todo_cnt > 0:
+                    existing_pid = active_voice_job_pid(out_dir)
+                    if existing_pid is not None:
+                        say(
+                            f"该输出目录已有存活的后台语音任务（PID={existing_pid}），跳过重复启动",
+                            "warn",
+                        )
+                        bg_launched = (existing_pid, out_dir / "voice_status.json", out_dir / "voice_job.log", todo_cnt, None)
+                    else:
+                        doc["voice_asr"] = {
+                            "total": voice_count,
+                            "todo": todo_cnt,
+                            "cached": est["cached"],
+                            "skipped_reason": "background_running",
+                        }
+                        paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+                        pid, sp, lp = launch_voice_job(
+                            out_dir, jf, stem, render_opts,
+                            a.voice_model, a.voice_device, a.voice_lang,
+                            not a.no_voice_cache, bool(a.export_audio),
+                        )
+                        est_min = round((est["todo_dur_s"] / 6.7) / 60, 1) if est["todo_dur_s"] else None
+                        bg_launched = (pid, sp, lp, todo_cnt, est_min)
+                else:
+                    def _on_flush(cur_doc: dict) -> None:
+                        write_outputs(cur_doc, gaps, out_dir, stem, render_opts)
+
+                    voice_asr.transcribe_doc_voices(
+                        doc,
+                        model_name=a.voice_model,
+                        device_pref=a.voice_device,
+                        lang=a.voice_lang,
+                        use_cache=not a.no_voice_cache,
+                        out_dir=out_dir,
+                        export_audio=bool(a.export_audio),
+                        status_path=(out_dir / "voice_status.json"),
+                        on_flush=_on_flush,
+                        protect_dir_fn=protect_dir,
+                        say=say,
+                    )
+                    paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+            except voice_asr.MissingVoiceDepsError as exc:
+                doc["voice_asr"] = {"total": voice_count, "skipped_reason": "missing_deps"}
+                paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+                if a.voice:
+                    say(f"已先保存全部文本导出至 {out_dir}", "step")
+                    raise CliError(str(exc)) from exc
+                say(str(exc), "warn")
+                say("已保存完整文本记录；运行 setup.cmd 装好依赖后重跑即可自动补全语音文字", "step")
+            except voice_asr.VoiceError as exc:
+                doc["voice_asr"] = {
+                    "total": voice_count,
+                    "skipped_reason": "voice_error",
+                    "error": str(exc)[:120],
+                }
+                paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+                say(f"语音转写失败但全部文本已安全保存：{exc}", "warn")
+            except Exception as exc:
+                doc["voice_asr"] = {
+                    "total": voice_count,
+                    "skipped_reason": "voice_error",
+                    "error": f"{type(exc).__name__}: {str(exc)[:100]}",
+                }
+                paths = write_outputs(doc, gaps, out_dir, stem, render_opts)
+                say(f"语音转写异常但全部文本已安全保存：{type(exc).__name__}: {exc}", "warn")
+
+    if a.clean_temp_db and not bg_launched:
+        cnt, freed = clean_temp_db_cache()
+        say(f"已清理 wechat-cli 临时解密库：{cnt} 个文件（释放 {freed / (1024 * 1024):.1f} MB）", "ok")
 
     delta = total - doc["message_count"]
     say("")
@@ -771,24 +1302,27 @@ def main() -> int:
     elif delta == 0:
         say("对账通过：数据集条数与微信统计一致", "ok")
     elif delta < 0:
-        say(f"数据集多出 {-delta:,} 条：可能存在窗口边界重复或统计口径差异（见 integrity.md）", "warn")
+        say(f"数据集多出 {-delta:,} 条：可能存在窗口边界重复或统计口径差异（见完整性报告）", "warn")
     else:
-        say(f"差 {delta:,} 条：可能是提前停止、会话首条边界、已清理旧消息或未解析行（见 integrity.md）", "warn")
+        say(f"差 {delta:,} 条：可能是提前停止、会话首条边界、已清理旧消息或未解析行（见完整性报告）", "warn")
     say(f"区间 {doc['range']['start']} → {doc['range']['end']}", "step")
     say(f"数据集 {jf}")
-    say(f"可读版 {mf}")
-    say(f"完整性 {rf}")
-
-    if a.redact:
-        extra_names = [x.strip() for x in re.split(r"[,，]", a.mask_names) if x.strip()]
-        share, counters = redact(doc, a.shift, extra_names)
-        sj = out_dir / "share_聊天记录.json"
-        sj.write_text(json.dumps(share, ensure_ascii=False, indent=1), encoding="utf-8")
-        sm = out_dir / "share_聊天记录.md"
-        render_share_md(share, sm)
-        say("已生成可分享副本（姓名/wxid/路径/ID/号码打码，raw 已丢弃）", "ok")
-        say(f"打码计数 {dict(counters)}", "step")
-        say(f"分享版 {sm}")
+    say(f"可读版 {mf}" + ("（已并入完整性报告）" if a.single_doc else ""))
+    if rf is not None:
+        say(f"完整性 {rf}")
+    if paths.get("html") is not None:
+        say(f"离线网页 {paths['html']}")
+    if bg_launched is not None:
+        pid, sp, lp, todo_cnt, est_min = bg_launched
+        eta_txt = f"（CPU 预估约 {est_min} 分钟，GPU 更快）" if est_min else ""
+        say(f"语音已转入后台运行：PID={pid}，待转写 {todo_cnt} 条{eta_txt}", "ok")
+        say(f"进度文件 {sp}", "step")
+        say(f"后台日志 {lp}", "step")
+        say("完成后会自动回写合并上述文档；中途中断重跑同命令可断点续传", "step")
+    if paths.get("share_md") is not None:
+        say("已生成可分享副本（姓名/wxid/路径/ID/号码打码，raw 与音频路径已丢弃）", "ok")
+        say(f"打码计数 {dict(paths['redact_counters'])}", "step")
+        say(f"分享版 {paths['share_md']}")
 
     say(f"耗时 {(dt.datetime.now() - t0).total_seconds():.1f} 秒", "step")
     say("提醒：未脱敏 JSON 含真实姓名与原始行，别上传、别贴进对话；要分享用 share_ 那份。", "warn")

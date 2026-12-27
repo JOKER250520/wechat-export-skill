@@ -1,7 +1,8 @@
-# Python cache
+# Python cache & local venv
 __pycache__/
 *.py[cod]
 *$py.class
+.venv/
 
 # WeChat keys & exported chat logs (never commit)
 all_keys.json
@@ -9,15 +10,26 @@ config.json
 .wechat-cli/
 wx-export/
 raw.json
+audio/
+*.ogg
+*.opus
+*.wav
+*.silk
 *_聊天记录.json
 *_聊天记录.md
+*_聊天记录.html
 share_聊天记录.json
 share_聊天记录.md
 share_*.json
 share_*.md
 integrity.md
+voice_status.json
+voice_job.log
+voice_job_meta.json
 
-# Local editors / OS
+# Local editors / OS / agent artifacts
+.memsearch/
+_exports/
 .vscode/
 .idea/
 .DS_Store

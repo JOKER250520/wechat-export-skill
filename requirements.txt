@@ -1,0 +1,2 @@
+# Pinned because voice_asr.py uses wechat-cli's internal AppContext / DBCache API
+wechat-cli==0.2.4

@@ -101,6 +101,22 @@ V1 用固定 key `cfcd208495d565ef` + `0x88`，密钥要另取。导出记录不
 若自己改回 `.ps1` 版本，用 `powershell -NoProfile -ExecutionPolicy Bypass -File xxx.ps1`，
 并注意 **PowerShell 5.1 读无 BOM 的 UTF-8 脚本会乱码**（需存成 UTF-8 with BOM）。
 
+## 语音转写相关问题
+
+- **未安装可选依赖**：默认导出遇到语音时不会崩溃，会先保存完整文本并提示安装。推荐直接跑 `setup.cmd --mirror` 在独立 `.venv` 中装齐全部依赖（避免污染全局 Python，且锁定 `wechat-cli==0.2.4`）。若手动安装：`pip install -r requirements.txt -r requirements-voice.txt`。
+- **想导文字 + 可直接点开听的原声**：加 `-ExportAudio -Html`，会在导出目录下生成 `audio/*.ogg`（Ogg/Opus 24kbps，比 WAV 小约 9 倍）和零依赖离线网页 `<会话>_聊天记录.html`（支持搜索、筛选和内嵌播放器）。
+- **语音太多怕卡死超时**：待转写语音 >100 条时默认自动转入后台进程，主命令几秒返回并打印 `voice_status.json` 进度文件与 `voice_job.log` 路径；期间每 20 条自动保存增量缓存、每 200 条或每 60 秒（以及结束/中断/失败时）回写合并文档，中途中断重跑同一条命令即可断点续传。想强行等它跑完可加 `-VoiceForeground`。
+- **用完清理临时解密数据库**：`wechat-cli` 自身会在 `%TEMP%\wechat_cli_cache\` 保留解密临时 SQLite 库，运行 `wx-export.cmd -CleanTempDb` 即可一键清理。
+- **只想导文字、不想等语音转写**：加 `-NoVoice` 即可极速完成文本导出。
+- **下载模型超时/慢**：设置 `set HF_ENDPOINT=https://hf-mirror.com` 后重试，或下载模型目录后传 `-VoiceModel D:\models\faster-whisper-small`。
+- **有 NVIDIA 显卡却回退 CPU**：`faster-whisper` / CTranslate2 在 Windows 上使用 CUDA 12 需要 `cublas`/`cudnn` DLL；脚本在 `auto` 模式下会自动回退到 CPU `int8` 保证不崩溃。如需启用 GPU 加速（并自动启用 `BatchedInferencePipeline` 批处理），推荐运行 `setup.cmd --gpu`（或 `pip install -r requirements-gpu.txt`）。
+- **中途中断或增量再导**：语音转写默认每 20 条自动落盘到本地缓存（`%USERPROFILE%\wx-export\_cache\`，哈希文件名、已收紧 ACL），重跑同一条命令会自动跳过已转写语音；要强制重跑用 `-NoVoiceCache`，要删缓存用 `-ClearVoiceCache`。
+- **音频命中小于语音总数 / 存在 `missing`**：
+  - 确认 `~/.wechat-cli/all_keys.json` 中包含 `message\media_*.db`（`-Check` 可直接查看数量，必要时打开微信运行 `wechat-cli init --force`）。
+  - 电脑端未下载/未点开过的旧语音，以及无 `voicelength` 属性的空壳 `<msg>` 记录，本地 `media_*.db` 中没有音频本体；脚本会优先把真实音频精准配给带 `voicelength` 的消息，避免错位。
+- **想对已导出的 JSON 单独补转写**：可直接跑
+  `python scripts\voice_asr.py "路径\xxx_聊天记录.json" --model small --device auto --lang zh`（若需对外分享，请再跑脱敏）。
+
 ## 想换路线（wechat-cli 暂时不可用时）
 
 本仓库只做 `wechat-cli` 的导出编排与脱敏，不包含数据库解密实现。若 `wechat-cli` 因微信大版本升级暂不可用：
