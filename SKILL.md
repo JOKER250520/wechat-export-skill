@@ -62,7 +62,7 @@ wx-export.cmd -Chat "张三"
 | 要能分享的副本 | `... -Chat "张三" -Redact`（可加 `-ShiftDays 30` 平移日期、`-MaskNames "本人真名,同事名"` 补打码） |
 | 大群/高频会话 | `... -Chat "群名" -Limit 5000 -ChunkDays 14` |
 | 收紧密钥目录 | `wx-export.cmd -Harden` |
-| 用完删密钥缓存 | `wx-export.cmd -PurgeKeys` |
+| 用完删密钥缓存 | `wx-export.cmd -PurgeKeys`（与 `-Chat`/`-Check`/`-List` 同用时会在完成后执行；后台语音未完成时跳过） |
 
 `-Limit` 是单个时间窗的条数上限，命中就自动二分重抓；`-ChunkDays` 是时间窗宽度。
 导全了却报「命中上限」在反复二分，就调小 `-ChunkDays`。
@@ -80,7 +80,7 @@ wx-export.cmd -Chat "张三"
 | `share_*` | 仅 `-Redact` 时生成：姓名→我/对方/成员A、wxid/路径/号码/链接打码、`raw` 与 `audio_file` 丢弃 |
 
 `type` 取值：`text image sticker voice video file link location call miniprogram
-transfer redpacket system recall`。只有 `text` 有 `content`，其余看类型 + `media`/`dur_s`；
+transfer redpacket card system recall`。只有 `text` 有 `content`，其余看类型 + `media`/`dur_s`；
 语音消息在已安装 `silk-python` + `faster-whisper` 且未传 `-NoVoice` 时自动转写并写入
 `transcript` 与 `voice_status`（`ok / empty / missing / failed`），
 `-Redact` 会对 `transcript` 执行与正文相同的打码规则。
@@ -90,7 +90,7 @@ transfer redpacket system recall`。只有 `text` 有 `content`，其余看类�
 ## 隐私红线（每次都要守）
 
 1. **终端不输出聊天正文、转写文本与原始行**。不要把 `content`、`transcript`、`raw`、`wxid` 打印到屏幕或贴进对话（`-List` 和导出状态行仅按需显示会话标题）。
-2. **不上传、不贴聊天记录**。要给别人看或给模型读，先 `-Redact`（正文或语音里若含本人真名请加 `-MaskNames`），只发 `share_*`。
+2. **不上传、不贴聊天记录**。要给别人看或给模型读，先 `-Redact`（单字昵称/备注不会自动打码，本人真名或单字名请手动加 `-MaskNames`），只发 `share_*`。规则脱敏 ≠ 匿名化（座机号、邮箱前 1–3 字符与完整域名、`share_*` 的 `generated_at`/`shift_days` 仍会保留），发给模型或他人前请人工复核一遍。
 3. **语音转写全程本地离线**：默认不留音频文件；开启 `-ExportAudio` 时才写出 `audio/*.ogg`（不进 `share_*`）；缓存放在 `%USERPROFILE%\wx-export\_cache\` 且已收紧 ACL（可 `-ClearVoiceCache` 删除）；另 `wechat-cli` 自身会在 `%TEMP%\wechat_cli_cache\` 缓存解密临时库，用完可 `-CleanTempDb` 清理。不要把私人语音发往云端 ASR API。
 4. **先保文本再转语音**：任何语音转写错误都不会导致已抓取的文本丢失；遇到大语音会话（默认 >100 条待转写）自动切入后台运行并写入 `voice_status.json`，**Agent 不要为了怕超时擅自加 `-NoVoice` 丢掉语音**，汇报后台进度文件与日志路径即可。
 5. **输出目录不进 git、不进同步盘**。默认目录已避开；`-Out` 自己指定时别选 OneDrive/Documents。

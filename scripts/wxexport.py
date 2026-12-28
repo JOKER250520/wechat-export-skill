@@ -102,7 +102,7 @@ def stats(name: str, base: list[str]) -> dict:
 def history(name: str, d0: dt.date, d1: dt.date, limit: int,
             want_media: bool, base: list[str]) -> dict:
     argv = ["history", name, "--limit", str(limit), "--format", "json",
-            "--start-time", f"{d0} 00:00", "--end-time", f"{d1} 23:59"]
+            "--start-time", f"{d0} 00:00:00", "--end-time", f"{d1} 23:59:59"]
     if want_media:
         argv.append("--media")
     return cli_json(argv, base)
@@ -125,7 +125,7 @@ TYPE_MAP = [
     ("[语音]", "voice"), ("[视频]", "video"), ("[文件]", "file"),
     ("[链接]", "link"), ("[位置]", "location"), ("[通话]", "call"),
     ("[小程序]", "miniprogram"), ("[转账]", "transfer"), ("[红包]", "redpacket"),
-    ("[系统]", "system"),
+    ("[名片]", "card"), ("[撤回]", "recall"), ("[系统]", "system"),
 ]
 RE_VOICE = re.compile(r'voicelength="(\d+)"')
 # 优先匹配带常见扩展名且可含空格的 Windows 路径，再兜底无空格路径
@@ -324,7 +324,7 @@ def build(raws: list[str], is_group: bool, chat: str, username: str,
             "sender": "原始发送者：me=本人，其余为会话标题/群成员昵称",
             "role": "me / other（单聊对方）/ member（群成员）/ system",
             "type": "text image sticker voice video file link location call "
-                    "miniprogram transfer redpacket system recall",
+                    "miniprogram transfer redpacket card system recall",
             "content": "仅文字消息有正文",
             "raw": "原始行（含类型前缀/XML），用于核对；分享前务必丢弃",
             "media": "本地媒体绝对路径（需 --media 解析）",
@@ -825,7 +825,8 @@ def active_voice_job_pid(out_dir: Path) -> int | None:
 
 def launch_voice_job(out_dir: Path, jf: Path, stem: str, render_opts: dict,
                      model_name: str, device_pref: str, lang: str,
-                     use_cache: bool, export_audio: bool) -> tuple[int, Path, Path]:
+                     use_cache: bool, export_audio: bool,
+                     todo_total: int = 0) -> tuple[int, Path, Path]:
     """以 detached 后台进程启动语音转写，防止大会话在 Agent 或终端中超时中断。"""
     existing_pid = active_voice_job_pid(out_dir)
     if existing_pid is not None:
@@ -870,6 +871,31 @@ def launch_voice_job(out_dir: Path, jf: Path, stem: str, render_opts: dict,
 
     with open(log_path, "ab") as log_f:
         proc = subprocess.Popen(cmd, stdout=log_f, stderr=log_f, **kwargs)
+    # 立刻以子进程 PID 写入初始 running 状态，堵住子进程启动前的并发守卫空窗
+    try:
+        already_child = False
+        if status_path.exists():
+            try:
+                cur = json.loads(status_path.read_text(encoding="utf-8"))
+                already_child = int(cur.get("pid") or 0) == proc.pid
+            except (OSError, ValueError, json.JSONDecodeError):
+                already_child = False
+        if not already_child:
+            script_dir = str(Path(__file__).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+            import voice_asr
+            voice_asr.write_status_file(
+                status_path,
+                "running",
+                {"total": todo_total},
+                0,
+                todo_total,
+                dt.datetime.now(),
+                pid=proc.pid,
+            )
+    except Exception:
+        pass
     return proc.pid, status_path, log_path
 
 
@@ -909,6 +935,22 @@ def safe_name(s: str) -> str:
     bad = set('\\/:*?"<>|') | {" "}
     out = "".join("_" if c in bad else c for c in s)
     return out[:40] or "chat"
+
+
+def make_default_out_dir(name: str, now: dt.datetime | None = None) -> Path:
+    """生成秒级时间戳默认输出目录，避免同一分钟重导覆盖并发生并发竞态。"""
+    base = Path.home() / "wx-export"
+    stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    stem = safe_name(name)
+    n = 0
+    while True:
+        suffix = f"_{n}" if n else ""
+        cand = base / f"{stem}_{stamp}{suffix}"
+        try:
+            cand.mkdir(parents=True, exist_ok=False)
+            return cand
+        except FileExistsError:
+            n += 1
 
 
 def key_path() -> Path:
@@ -1017,7 +1059,7 @@ def main() -> int:
         cnt = voice_asr.clear_voice_cache()
         say(f"已清理 {cnt} 个语音转写缓存文件", "ok")
 
-    if a.purge:
+    def _do_purge_keys() -> None:
         kp = key_path()
         if kp.exists():
             kp.unlink()
@@ -1037,6 +1079,8 @@ def main() -> int:
     # 维护性开关单独使用时不要求 -Chat，也不依赖 wechat-cli 可用，直接返回 0
     did_maint = bool(a.clean_temp_db or a.clear_voice_cache or a.purge or a.harden)
     if did_maint and not (a.chat or a.check or a.list):
+        if a.purge:
+            _do_purge_keys()
         return 0
 
     base = find_cli()
@@ -1093,8 +1137,8 @@ def main() -> int:
                     "运行 setup.cmd 或 pip install -U silk-python faster-whisper 启用",
                     "warn",
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            say(f"语音转写自检异常：{type(e).__name__}: {e}", "warn")
         cdir = temp_db_cache_dir()
         if cdir.exists():
             t_bytes = sum(p.stat().st_size for p in cdir.iterdir() if p.is_file())
@@ -1106,6 +1150,8 @@ def main() -> int:
         except CliError as e:
             say(str(e), "warn")
             fatal = True
+        if a.purge:
+            _do_purge_keys()
         return 1 if fatal else 0
 
     if a.list:
@@ -1118,6 +1164,8 @@ def main() -> int:
             say(f"{tag} {s.get('chat', ''):<22} 末条 {t}", "step")
         if not a.show_all and len(ss) > 100:
             say(f"仅显示前 100 个，共 {len(ss)} 个；加 -All 显示全部", "step")
+        if a.purge:
+            _do_purge_keys()
         return 0
 
     if not a.chat:
@@ -1153,10 +1201,12 @@ def main() -> int:
     total = int(info.get("total") or 0)
     say(f"会话：{name}{'（群）' if is_group else ''}   微信统计 {total:,} 条", "ok")
 
-    # 输出目录
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M")
-    out_dir = Path(a.out) if a.out else (Path.home() / "wx-export" / f"{safe_name(name)}_{stamp}")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # 输出目录（默认秒级时间戳 + 碰撞后缀；显式 -Out 保持原路径以支持重导/续传）
+    if a.out:
+        out_dir = Path(a.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = make_default_out_dir(name)
     say("输出目录权限已收紧（仅当前用户 + SYSTEM）" if protect_dir(out_dir)
         else "权限收紧失败，请手动 icacls 检查且别把目录放同步盘", "step")
 
@@ -1241,6 +1291,7 @@ def main() -> int:
                             out_dir, jf, stem, render_opts,
                             a.voice_model, a.voice_device, a.voice_lang,
                             not a.no_voice_cache, bool(a.export_audio),
+                            todo_total=todo_cnt,
                         )
                         est_min = round((est["todo_dur_s"] / 6.7) / 60, 1) if est["todo_dur_s"] else None
                         bg_launched = (pid, sp, lp, todo_cnt, est_min)
@@ -1290,6 +1341,11 @@ def main() -> int:
     if a.clean_temp_db and not bg_launched:
         cnt, freed = clean_temp_db_cache()
         say(f"已清理 wechat-cli 临时解密库：{cnt} 个文件（释放 {freed / (1024 * 1024):.1f} MB）", "ok")
+    if a.purge:
+        if bg_launched is not None:
+            say("已跳过 -PurgeKeys：后台语音任务仍在运行，需要读取 media_*.db 密钥；完成后请单独运行 -PurgeKeys", "warn")
+        else:
+            _do_purge_keys()
 
     delta = total - doc["message_count"]
     say("")

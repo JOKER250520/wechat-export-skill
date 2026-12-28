@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.1 (2026-12-28)
+
+- **Data completeness & concurrency (P1)**:
+  - Fixed silent drop of the last 59 seconds (`23:59:01–23:59:59`) of every fetch window by passing explicit `00:00:00` and `23:59:59` timestamps to `wechat-cli history` (since `wechat-cli` only pads pure `YYYY-MM-DD` dates to `23:59:59`).
+  - Default output directory now uses second-level timestamps (`YYYYMMDD-HHMMSS`) with atomic collision suffixes (`_1`, `_2`, ...); explicit `-Out` keeps its exact path for resume/re-export.
+  - `launch_voice_job()` now immediately writes initial `voice_status.json` with the spawned **child PID** (`proc.pid`, via new optional `pid` parameter on `write_status_file`), closing the startup guard window before the child boots.
+- **Correctness & docs (P2)**:
+  - Added `[名片]` (`card`) and `[撤回]` (`recall`) prefixes to `TYPE_MAP` to match `wechat-cli 0.2.4` `format_msg_type` output, and updated `field_notes`, `SKILL.md`, and `README.md`.
+  - `-Check` now logs a warning on voice environment probe exceptions instead of silently swallowing them (still non-fatal).
+  - Deferred `-PurgeKeys` when combined with `-Check` / `-List` / `-Chat` so keys are deleted *after* the operation completes (skipped with a warning when a background voice job is still running).
+  - Expanded redaction boundary reminders in `SKILL.md` and `README.md` (single-char names, landlines, email prefix/domain, `generated_at` / `shift_days`).
+  - Added synthetic regression tests covering all `v1.2.1` fixes in `tests/test_smoke.py`.
+
 ## 1.2.0 (2026-12-27)
 
 - **Reliability (P1)**:

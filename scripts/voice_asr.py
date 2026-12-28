@@ -613,7 +613,7 @@ def _audio_stem(item: dict) -> str:
 
 def write_status_file(status_path: Path | None, state: str, stats: dict,
                       done: int, todo_total: int, started_at: dt.datetime,
-                      error: str = "") -> None:
+                      error: str = "", pid: int | None = None) -> None:
     if status_path is None:
         return
     elapsed = max((dt.datetime.now() - started_at).total_seconds(), 0.001)
@@ -622,7 +622,7 @@ def write_status_file(status_path: Path | None, state: str, stats: dict,
         eta_s = round((elapsed / done) * (todo_total - done))
     payload = {
         "state": state,
-        "pid": os.getpid(),
+        "pid": os.getpid() if pid is None else int(pid),
         "total_voices": stats.get("total", 0),
         "matched": stats.get("matched", 0),
         "missing": stats.get("missing", 0),

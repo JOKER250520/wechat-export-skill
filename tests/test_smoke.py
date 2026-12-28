@@ -73,6 +73,17 @@ class TestParsingAndMasking(unittest.TestCase):
         self.assertEqual(m_v["type"], "voice")
         self.assertEqual(m_v["dur_s"], 3.2)
 
+        # wechat-cli 0.2.4 [名片] and [撤回] prefixes (including non-standard recall text)
+        m_card = wx.parse_one("[2026-01-02 10:07] me: [名片] 某公众号", False)
+        self.assertEqual(m_card["type"], "card")
+        self.assertEqual(m_card["content"], "")
+        m_rec3 = wx.parse_one("[2026-01-02 10:08] [系统] [撤回] 自定义撤回文案或较长内容" + "X" * 50, False)
+        self.assertEqual(m_rec3["type"], "recall")
+        self.assertEqual(m_rec3["content"], "")
+        m_rec4 = wx.parse_one("[2026-01-02 10:09] 李四: [撤回] <sysmsg><revokemsg/></sysmsg>", True)
+        self.assertEqual(m_rec4["type"], "recall")
+        self.assertEqual(m_rec4["content"], "")
+
     def test_redact_all_rules_and_email_punctuation(self):
         raws = [
             "[2026-01-02 10:00] me: 加我wxid_secret999 邮箱alice@example.com @王五 手机138-1234-5678 15位110101850101123 18位11010119900101123X 我叫赵六",
@@ -156,6 +167,19 @@ class TestOutputsAndHtml(unittest.TestCase):
 
 
 class TestFetchAndVoiceMatching(unittest.TestCase):
+    def test_history_passes_full_second_bounds(self):
+        captured = {}
+
+        def fake_cli_json(argv, base):
+            captured["argv"] = argv
+            return {"messages": [], "failures": []}
+
+        with mock.patch.object(wx, "cli_json", side_effect=fake_cli_json):
+            wx.history("t", dt.date(2026, 1, 1), dt.date(2026, 1, 31), 8000, False, ["wechat-cli"])
+        argv = captured["argv"]
+        self.assertEqual(argv[argv.index("--start-time") + 1], "2026-01-01 00:00:00")
+        self.assertEqual(argv[argv.index("--end-time") + 1], "2026-01-31 23:59:59")
+
     def test_fetch_crosses_9_month_gap_and_warns_on_truncation(self):
         orig = wx.history
         try:
@@ -270,6 +294,75 @@ class TestExitCodesAndConcurrency(unittest.TestCase):
             self.assertIn("boom", (d / "integrity.md").read_text(encoding="utf-8"))
             self.assertEqual(json.loads(sp.read_text(encoding="utf-8"))["state"], "failed")
             self.assertFalse(meta.exists())
+
+    def test_make_default_out_dir_second_precision_and_suffix(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            fixed = dt.datetime(2026, 12, 28, 16, 10, 5)
+            with mock.patch.object(pathlib.Path, "home", return_value=fake_home):
+                d1 = wx.make_default_out_dir("测试会话", now=fixed)
+                d2 = wx.make_default_out_dir("测试会话", now=fixed)
+            self.assertEqual(d1.name, "测试会话_20261228-161005")
+            self.assertEqual(d2.name, "测试会话_20261228-161005_1")
+            self.assertTrue(d1.is_dir() and d2.is_dir())
+
+    def test_launch_voice_job_writes_child_pid_immediately(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            jf = d / "t_聊天记录.json"
+            jf.write_text("{}", encoding="utf-8")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 54321
+            with mock.patch.object(wx.subprocess, "Popen", return_value=fake_proc):
+                pid, sp, _ = wx.launch_voice_job(
+                    d, jf, "t", {}, "small", "auto", "zh", True, False, todo_total=12
+                )
+            self.assertEqual(pid, 54321)
+            st = json.loads(sp.read_text(encoding="utf-8"))
+            self.assertEqual(st["state"], "running")
+            self.assertEqual(st["pid"], 54321)
+            self.assertNotEqual(st["pid"], os.getpid())
+            self.assertEqual(st["todo_total"], 12)
+
+    def test_check_warns_on_voice_probe_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            wc = fake_home / ".wechat-cli"
+            wc.mkdir()
+            db_dir = fake_home / "db"
+            db_dir.mkdir()
+            (wc / "config.json").write_text(json.dumps({"db_dir": str(db_dir)}), encoding="utf-8")
+            (wc / "all_keys.json").write_text("{}", encoding="utf-8")
+            msgs = []
+            with mock.patch.object(pathlib.Path, "home", return_value=fake_home), \
+                 mock.patch.object(wx, "find_cli", return_value=["wechat-cli"]), \
+                 mock.patch.object(wx, "cli", return_value="wechat-cli, version 0.2.4"), \
+                 mock.patch.object(wx, "sessions", return_value=[]), \
+                 mock.patch.object(va, "probe_voice_env", side_effect=ImportError("broken fw")), \
+                 mock.patch.object(wx, "say", side_effect=lambda m, t="": msgs.append((t, m))), \
+                 mock.patch.object(sys, "argv", ["wxexport", "-Check"]):
+                rc = wx.main()
+            self.assertEqual(rc, 0)
+            self.assertTrue(any(t == "warn" and "ImportError" in m and "broken fw" in m for t, m in msgs))
+
+    def test_purge_keys_deferred_after_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = pathlib.Path(td)
+            wc = fake_home / ".wechat-cli"
+            wc.mkdir()
+            db_dir = fake_home / "db"
+            db_dir.mkdir()
+            (wc / "config.json").write_text(json.dumps({"db_dir": str(db_dir)}), encoding="utf-8")
+            kp = wc / "all_keys.json"
+            kp.write_text("{}", encoding="utf-8")
+            with mock.patch.object(pathlib.Path, "home", return_value=fake_home), \
+                 mock.patch.object(wx, "find_cli", return_value=["wechat-cli"]), \
+                 mock.patch.object(wx, "cli", return_value="wechat-cli, version 0.2.4"), \
+                 mock.patch.object(wx, "sessions", return_value=[]), \
+                 mock.patch.object(sys, "argv", ["wxexport", "-PurgeKeys", "-Check"]):
+                rc = wx.main()
+            self.assertEqual(rc, 0)
+            self.assertFalse(kp.exists())
 
 
 if __name__ == "__main__":

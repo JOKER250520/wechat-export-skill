@@ -14,7 +14,7 @@
 - **自动处理大历史**：按时间窗倒序抓取（默认 30 天 / 窗），命中单窗条数上限时自动二分重抓，尽量不漏消息。
 - **结构化数据**：统一 `wxchat/1` schema，逐条包含时间、发送方、角色、类型、文本、原始行，下游可直接消费。
 - **可核对的完整性报告**：导出条数 vs 微信统计总数、类型分布、匿名发送方分布、每月消息量、抓取窗口、超过 7 天的断档、截断与早停告警、未解析行计数。
-- **消息类型覆盖**：`text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `system` `recall`；语音附带时长，`-Media` 附带图片/文件/链接本地路径，撤回消息按系统标记识别，尽量不误伤普通聊天。
+- **消息类型覆盖**：`text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `card` `system` `recall`；语音附带时长，`-Media` 附带图片/文件/链接本地路径，撤回消息按 `[撤回]` 前缀与系统标记识别，尽量不误伤普通聊天。
 - **文本 + 语音一体化离线导出（先保文本、大会话自动后台）**：一条命令同时导出文字记录与语音转文字；**先原子落盘全部文本与报告**，再启动语音转写（即使模型/密钥报错也绝不丢文本）。默认待转写语音 >100 条自动转入后台进程运行并实时写 `voice_status.json`，每 20 条原子保存增量缓存，每 200 条或每 60 秒（以及结束/中断/失败时）回写合并文档，中断重跑秒接上。
 - **精准语音配对与零 `ffmpeg` 原声归档**：从 `media_*.db` 提取 SILK v3 音频，采用「两轮 + 全局最小时长误差 + 跨分钟 ≤1.0s 补配对」（解决同分钟连发多条语音与空壳行混杂）；`silk-python`（预编译 wheel，兼容 Python 3.13）内存解码直喂 `faster-whisper`（GPU 自动尝试 `BatchedInferencePipeline` 批处理加速，缺 CUDA 运行库自动平滑回退 CPU `int8`）；`-ExportAudio` 用 PyAV Ogg/Opus 24kbps 导出小体积可播原声（4 小时约 50MB，比 WAV 小约 9 倍），配合 `-Html` 生成可搜索、可筛选、内嵌播放器的离线网页档案。
 - **隐私优先的默认值**：终端不打印聊天正文、`raw` 和 `wxid`；`-Check` 掩码路径中的 `wxid_` 与用户名；默认输出目录避开 OneDrive 同步目录；创建后收紧 ACL 并校验结果；原始消息行列表默认不落盘。
@@ -41,7 +41,7 @@
 | 临时解密库 | `wechat-cli` 自身会在 `%TEMP%\wechat_cli_cache\` 缓存解密后的临时 SQLite 库，可用 `-CleanTempDb` 一键清理。 |
 | 密钥缓存 | `~/.wechat-cli/all_keys.json` 可用 `-Harden` 收紧目录权限、导出完用 `-PurgeKeys` 删除。 |
 
-> 说明：`-Redact` 是按姓名列表 + 正则做的脱敏，能去掉直接标识，但正文里的地址、独特事件、金额等仍可能让人推断出身份，「脱敏」不等于「匿名化」。公开分享前请自己过一遍，并尽量只分享 `share_*` 文件，不发未脱敏的 JSON / Markdown。
+> 说明：`-Redact` 是按姓名列表 + 正则做的脱敏，能去掉直接标识，但单字昵称/备注不会自动打码（请手动传 `-MaskNames`），座机号、邮箱前 1–3 字符与域名、`share_*` 的 `generated_at`/`shift_days` 以及正文里的地址/事件等间接线索仍可能保留，「脱敏」不等于「匿名化」。公开分享或发给模型前请人工过一遍，并只发 `share_*` 文件，不发未脱敏的 JSON / Markdown。
 
 ---
 
@@ -141,7 +141,7 @@ wx-export.cmd -Chat <会话名> [选项]
 | `-All` | 与 `-List` 配合显示全部会话 |
 | `-Check` | 环境自检（db_dir、密钥缓存、微信进程、会话数，路径已掩码） |
 | `-Harden` | 收紧 `~/.wechat-cli` 目录权限（仅当前用户 + SYSTEM） |
-| `-PurgeKeys` | 删除 `~/.wechat-cli/all_keys.json` 密钥缓存 |
+| `-PurgeKeys` | 删除 `~/.wechat-cli/all_keys.json` 密钥缓存（与 `-Chat`/`-Check`/`-List` 同用时会在结束后执行；后台语音任务仍在运行时跳过并提醒） |
 | `-KeepRaw` | 把原始消息行列表写到 `raw.json`（默认不落盘） |
 
 常见组合：
@@ -187,7 +187,7 @@ wx-export.cmd -Chat "群名" -Limit 20000 -ChunkDays 7
 | `date` / `time` / `ts` | 日期（`YYYY-MM-DD`）、界面时间（精确到分钟）、排序用时间戳（`YYYY-MM-DD HH:MM:SS`） |
 | `sender` | 原始发送方：`me` = 本人，其余为备注 / 昵称 |
 | `role` | `me` / `other`（单聊对方）/ `member`（群成员）/ `system` |
-| `type` | `text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `system` `recall` |
+| `type` | `text` `image` `sticker` `voice` `video` `file` `link` `location` `call` `miniprogram` `transfer` `redpacket` `card` `system` `recall` |
 | `content` | 仅 `text` 有正文 |
 | `raw` | 原始行（含类型前缀 / XML），用于核对；分享前务必丢弃 |
 | `dur_s` | 语音时长（秒，可选） |
